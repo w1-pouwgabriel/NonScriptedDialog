@@ -9,9 +9,15 @@
 
 void UNPCDialogSubsystem::RegisterNPC(FName NPCId, UNPCCharacterSheetAsset* CharacterSheetAsset, int32 MaxHistoryEntries)
 {
-	if (ContextRegistry.Contains(NPCId))
+	if (const FNPCConversationState* Existing = ContextRegistry.Find(NPCId))
 	{
-		return; // Already registered - safe to call again from BeginPlay on level reload etc.
+		// Already registered - safe to call again from BeginPlay on level reload etc.
+		// A different sheet means two NPCs were given the same id and would share one memory.
+		if (Existing->CharacterSheetAsset != CharacterSheetAsset)
+		{
+			UE_LOG(LogTemp, Error, TEXT("RegisterNPC - id '%s' is already used by a different character. Give each NPC a unique NPCId."), *NPCId.ToString());
+		}
+		return;
 	}
 
 	if (!CharacterSheetAsset)
@@ -25,7 +31,7 @@ void UNPCDialogSubsystem::RegisterNPC(FName NPCId, UNPCCharacterSheetAsset* Char
 	NewState.CachedBaseSystemPrompt = CharacterSheetAsset->BuildBaseSystemPrompt();
 	NewState.MaxHistoryEntries = MaxHistoryEntries;
 
-	LoadHistoryFromDisk(NPCId, CharacterSheetAsset, NewState.ConversationHistory);
+	LoadHistoryFromDisk(NPCId, NewState.ConversationHistory);
 	ContextRegistry.Add(NPCId, MoveTemp(NewState));
 }
 
@@ -37,7 +43,8 @@ void UNPCDialogSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 	{
 		Llama->ModelParams.PathToModel = TEXT("./qwen2.5-1.5b-instruct-q8_0.gguf");
 		Llama->ModelParams.SystemPrompt = TEXT("You are a helpful assistant.");
-		//Llama->OnModelLoaded.AddDynamic(this, &UNPCDialogSubsystem::OnModelLoaded);
+		Llama->OnModelLoaded.AddDynamic(this, &UNPCDialogSubsystem::HandleLlamaModelLoaded);
+		Llama->OnError.AddDynamic(this, &UNPCDialogSubsystem::HandleLlamaError);
 		Llama->ModelParams.StopSequences = { TEXT("\nPlayer:") };
 		Llama->OnResponseGenerated.AddDynamic(this, &UNPCDialogSubsystem::HandleLlamaResponseGenerated);
 		Llama->OnTokenGenerated.AddDynamic(this, &UNPCDialogSubsystem::HandleLlamaTokenGenerated);
@@ -55,6 +62,8 @@ void UNPCDialogSubsystem::Deinitialize()
 	{
 		if (ULlamaSubsystem* Llama = GEngine->GetEngineSubsystem<ULlamaSubsystem>())
 		{
+			Llama->OnModelLoaded.RemoveDynamic(this, &UNPCDialogSubsystem::HandleLlamaModelLoaded);
+			Llama->OnError.RemoveDynamic(this, &UNPCDialogSubsystem::HandleLlamaError);
 			Llama->OnResponseGenerated.RemoveDynamic(this, &UNPCDialogSubsystem::HandleLlamaResponseGenerated);
 			Llama->OnTokenGenerated.RemoveDynamic(this, &UNPCDialogSubsystem::HandleLlamaTokenGenerated);
 			// Deliberately NOT calling Llama->UnloadModel() here - ULlamaSubsystem
@@ -66,6 +75,27 @@ void UNPCDialogSubsystem::Deinitialize()
 	Super::Deinitialize();
 }
 
+TArray<FName> UNPCDialogSubsystem::GetRegisteredNPCIds() const
+{
+	TArray<FName> Ids;
+	ContextRegistry.GetKeys(Ids);
+	return Ids;
+}
+
+const UNPCCharacterSheetAsset* UNPCDialogSubsystem::GetCharacterSheet(FName NPCId) const
+{
+	const FNPCConversationState* State = ContextRegistry.Find(NPCId);
+	return State ? State->CharacterSheetAsset.Get() : nullptr;
+}
+
+void UNPCDialogSubsystem::SetConversationHistory(FName NPCId, const TArray<FNPCConversationEntry>& History)
+{
+	if (FNPCConversationState* State = ContextRegistry.Find(NPCId))
+	{
+		State->ConversationHistory = History;
+	}
+}
+
 bool UNPCDialogSubsystem::IsNPCRegistered(FName NPCId) const
 {
 	return ContextRegistry.Contains(NPCId);
@@ -73,7 +103,7 @@ bool UNPCDialogSubsystem::IsNPCRegistered(FName NPCId) const
 
 FString UNPCDialogSubsystem::GetHistoryFilePath(FName NPCId) const
 {
-	return FPaths::ProjectSavedDir() / TEXT("NPCDialogueHistory") / (NPCId.ToString() + TEXT(".json"));
+	return FPaths::ProjectSavedDir() / TEXT("NPCDialogueHistory") / (SanitizeForFilename(NPCId.ToString()) + TEXT(".json"));
 }
 
 void UNPCDialogSubsystem::SaveHistoryToDisk(FName NPCId, const FNPCConversationState& State)
@@ -91,14 +121,14 @@ void UNPCDialogSubsystem::SaveHistoryToDisk(FName NPCId, const FNPCConversationS
 	TSharedRef<TJsonWriter<>> Writer = TJsonWriterFactory<>::Create(&OutputString);
 	FJsonSerializer::Serialize(JsonArray, Writer);
 
-	const FString FilePath = GetHistoryFilePath(NPCId, State.CharacterSheetAsset);
+	const FString FilePath = GetHistoryFilePath(NPCId);
 	IFileManager::Get().MakeDirectory(*FPaths::GetPath(FilePath), true);
 	FFileHelper::SaveStringToFile(OutputString, *FilePath);
 }
 
-bool UNPCDialogSubsystem::LoadHistoryFromDisk(FName NPCId, const UNPCCharacterSheetAsset* CharacterSheetAsset, TArray<FNPCConversationEntry>& OutHistory) const
+bool UNPCDialogSubsystem::LoadHistoryFromDisk(FName NPCId, TArray<FNPCConversationEntry>& OutHistory) const
 {
-	const FString FilePath = GetHistoryFilePath(NPCId, CharacterSheetAsset);
+	const FString FilePath = GetHistoryFilePath(NPCId);
 	FString FileContents;
 	if (!FFileHelper::LoadFileToString(FileContents, *FilePath))
 	{
@@ -145,26 +175,6 @@ FString UNPCDialogSubsystem::SanitizeForFilename(const FString& Input) const
 	}
 
 	return Result;
-}
-
-FString UNPCDialogSubsystem::GetHistoryFilePath(FName NPCId, const UNPCCharacterSheetAsset* CharacterSheetAsset) const
-{
-	FString FileBaseName;
-	if (CharacterSheetAsset && !CharacterSheetAsset->CharacterSheet.CharacterName.IsEmpty())
-	{
-		// e.g. "Bjorn_Blacksmith" - far easier to identify in the save folder
-		// than the actor's auto-generated instance name.
-		const FString Name = SanitizeForFilename(CharacterSheetAsset->CharacterSheet.CharacterName);
-		const FString Role = SanitizeForFilename(CharacterSheetAsset->CharacterSheet.Role);
-		FileBaseName = Role.IsEmpty() ? Name : FString::Printf(TEXT("%s_%s"), *Name, *Role);
-	}
-	else
-	{
-		// Fallback if no character sheet is assigned yet - still readable-ish.
-		FileBaseName = SanitizeForFilename(NPCId.ToString());
-	}
-
-	return FPaths::ProjectSavedDir() / TEXT("NPCDialogueHistory") / (FileBaseName + TEXT(".json"));
 }
 
 void UNPCDialogSubsystem::StartBenchmarkSweep(FName NPCId)
@@ -229,7 +239,8 @@ void UNPCDialogSubsystem::LoadNextBenchmarkModel()
 	const FString& NextModelPath = BenchmarkModelPaths[BenchmarkModelIndex];
 	UE_LOG(LogTemp, Log, TEXT("--- Loading model %d/%d: %s ---"), BenchmarkModelIndex + 1, BenchmarkModelPaths.Num(), *NextModelPath);
 
-	ResetConversation(BenchmarkNPCId);
+	// Memory only: the sweep must not delete the player's saved conversation.
+	SetConversationHistory(BenchmarkNPCId, {});
 
 	Llama->ModelParams.PathToModel = NextModelPath;
 	Llama->LoadModel(/*bForceReload=*/true);
@@ -286,20 +297,11 @@ TArray<FNPCConversationEntry> UNPCDialogSubsystem::GetConversationHistory(FName 
 
 void UNPCDialogSubsystem::RequestGeneration(FName NPCId, const FString& PlayerInput, FOnDialogResponse OnComplete)
 {
-	FNPCConversationState* State = ContextRegistry.Find(NPCId);
-	if (!State)
+	if (!ContextRegistry.Contains(NPCId))
 	{
 		UE_LOG(LogTemp, Warning, TEXT("RequestGeneration called for unregistered NPC '%s'."), *NPCId.ToString());
 		return;
 	}
-
-	// Record the player's line immediately so it's part of history even
-	// while the request is still sitting in the queue.
-	FNPCConversationEntry Entry;
-	Entry.Speaker = ENPCDialogSpeaker::Player;
-	Entry.Text = PlayerInput;
-	State->ConversationHistory.Add(Entry);
-	TrimHistoryIfNeeded(*State);
 
 	FPendingDialogueRequest Request;
 	Request.NPCId = NPCId;
@@ -317,6 +319,12 @@ void UNPCDialogSubsystem::ProcessNextRequest()
 		return; // Something is already running against the shared model - it'll call this again when done.
 	}
 
+	ULlamaSubsystem* Llama = GEngine ? GEngine->GetEngineSubsystem<ULlamaSubsystem>() : nullptr;
+	if (!Llama || !Llama->IsModelLoaded())
+	{
+		return; // Stays queued - HandleLlamaModelLoaded calls this again once the model is ready.
+	}
+
 	FPendingDialogueRequest NextRequest;
 	if (!PendingRequests.Dequeue(NextRequest))
 	{
@@ -331,12 +339,13 @@ void UNPCDialogSubsystem::ProcessNextRequest()
 		return;
 	}
 
-	ULlamaSubsystem* Llama = GEngine ? GEngine->GetEngineSubsystem<ULlamaSubsystem>() : nullptr;
-	if (!Llama || !Llama->IsModelLoaded())
-	{
-		UE_LOG(LogTemp, Warning, TEXT("ProcessNextRequest - model not loaded yet, dropping request for '%s'."), *NextRequest.NPCId.ToString());
-		return; // Could re-queue instead of dropping, depending on how you want to handle a cold-start race.
-	}
+	// Recorded here rather than when queued, so that a second line sent to the
+	// same NPC cannot land in the history before the reply to the first.
+	FNPCConversationEntry PlayerEntry;
+	PlayerEntry.Speaker = ENPCDialogSpeaker::Player;
+	PlayerEntry.Text = NextRequest.PlayerInput;
+	State->ConversationHistory.Add(PlayerEntry);
+	TrimHistoryIfNeeded(*State);
 
 	// Mark as generating and remember which request is in flight, so
 	// HandleLlamaResponseGenerated (which carries no NPC id of its own)
@@ -386,6 +395,13 @@ void UNPCDialogSubsystem::HandleGenerationComplete(FName NPCId, FString Generate
 		Entry.Text = GeneratedText;
 		State->ConversationHistory.Add(Entry);
 		TrimHistoryIfNeeded(*State);
+
+		// Closing the chat window also saves, but the player may walk off to
+		// another NPC before this reply is finished.
+		if (bAutoSaveEnabled && !bBenchmarkRunning)
+		{
+			SaveHistoryToDisk(NPCId, *State);
+		}
 	}
 
 	bIsGenerating = false;
@@ -414,8 +430,41 @@ FString UNPCDialogSubsystem::SanitizeGeneratedResponse(const FString& RawRespons
 	return Result;
 }
 
+void UNPCDialogSubsystem::HandleLlamaModelLoaded(const FString& ModelName)
+{
+	ProcessNextRequest();
+}
+
+void UNPCDialogSubsystem::HandleLlamaError(const FString& ErrorMessage, int32 ErrorCode)
+{
+	UE_LOG(LogTemp, Error, TEXT("Llama error %d (NPC '%s'): %s"), ErrorCode, *CurrentGeneratingNPCId.ToString(), *ErrorMessage);
+
+	// Codes come from FLlamaInternal::Generate: 31 = context full, 32 = decode
+	// failed. Only these end a generation without OnResponseGenerated. After
+	// other errors a response still follows, so completing here as well would
+	// credit that response to the next NPC in the queue.
+	const bool bGenerationAborted = (ErrorCode == 31 || ErrorCode == 32);
+	if (!bIsGenerating || !bGenerationAborted)
+	{
+		return;
+	}
+
+	const FName FailedNPCId = CurrentGeneratingNPCId;
+	if (FNPCConversationState* State = ContextRegistry.Find(FailedNPCId))
+	{
+		// Drop the older half, otherwise the next attempt overflows again.
+		State->ConversationHistory.RemoveAt(0, State->ConversationHistory.Num() / 2);
+	}
+	HandleGenerationComplete(FailedNPCId, TEXT("Hm? Sorry, I lost my train of thought."), CurrentCallback);
+}
+
 void UNPCDialogSubsystem::HandleLlamaResponseGenerated(const FString& Response)
 {
+	if (!bIsGenerating)
+	{
+		return; // Not one of ours.
+	}
+
 	const double ElapsedSeconds = FPlatformTime::Seconds() - RequestStartTimeSeconds;
 	LogPerformanceSample(CurrentGeneratingNPCId, CurrentGeneratedTokenCount, ElapsedSeconds);
 

@@ -80,11 +80,25 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "NPC|Dialogue")
 	TArray<FNPCConversationEntry> GetConversationHistory(FName NPCId) const;
 
-	FString GetHistoryFilePath(FName NPCId) const;
 	void SaveHistoryToDisk(FName NPCId, const FNPCConversationState& State); 
-	bool LoadHistoryFromDisk(FName NPCId, const UNPCCharacterSheetAsset* CharacterSheetAsset, TArray<FNPCConversationEntry>& OutHistory) const;
-	FString GetHistoryFilePath(FName NPCId, const UNPCCharacterSheetAsset* CharacterSheetAsset) const;
+	bool LoadHistoryFromDisk(FName NPCId, TArray<FNPCConversationEntry>& OutHistory) const;
+
+	// Keyed by NPCId only. Name and role are not unique, so using them would
+	// let two NPCs read and overwrite each other's history.
+	FString GetHistoryFilePath(FName NPCId) const;
 	FString SanitizeForFilename(const FString& Input) const;
+
+	/** Ids of every NPC currently registered, in registration order. */
+	UFUNCTION(BlueprintPure, Category = "NPC|Dialogue")
+	TArray<FName> GetRegisteredNPCIds() const;
+
+	const UNPCCharacterSheetAsset* GetCharacterSheet(FName NPCId) const;
+
+	/** Swaps in a history without touching the save file. Used by the context-bleed test to run on a clean slate and restore afterwards. */
+	void SetConversationHistory(FName NPCId, const TArray<FNPCConversationEntry>& History);
+
+	/** While true, finished replies are not written to disk. */
+	void SetAutoSaveEnabled(bool bEnabled) { bAutoSaveEnabled = bEnabled; }
 
 	UFUNCTION(BlueprintCallable, Category = "NPC|Benchmark")
 	void StartBenchmarkSweep(FName NPCId);
@@ -136,6 +150,7 @@ private:
 
 	TQueue<FPendingDialogueRequest> PendingRequests;
 	bool bIsGenerating = false;
+	bool bAutoSaveEnabled = true;
 
 	UPROPERTY()
 	TObjectPtr<ULlamaSubsystem> LlamaModelInstance;
@@ -165,6 +180,15 @@ private:
 	// signature against FOnResponseGeneratedSignature in LlamaDataTypes.h.
 	UFUNCTION()
 	void HandleLlamaResponseGenerated(const FString& Response);
+
+	// Requests made before the model is ready stay queued until this fires.
+	UFUNCTION()
+	void HandleLlamaModelLoaded(const FString& ModelName);
+
+	// Without this a failed generation would leave bIsGenerating set forever
+	// and silence every NPC, because they all share one queue.
+	UFUNCTION()
+	void HandleLlamaError(const FString& ErrorMessage, int32 ErrorCode);
 
 	double RequestStartTimeSeconds = 0.0;
 	int32 CurrentGeneratedTokenCount = 0;
