@@ -22,7 +22,7 @@ void UNPCDialogComponent::BeginPlay()
 	{
 		if (UNPCDialogSubsystem* Subsystem = GI->GetSubsystem<UNPCDialogSubsystem>())
 		{
-			Subsystem->RegisterNPC(NPCId, CharacterSheetAsset, MaxHistoryEntries);
+			Subsystem->RegisterNPC(NPCId, CharacterSheetAsset);
 		}
 	}
 }

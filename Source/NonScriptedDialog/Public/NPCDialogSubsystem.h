@@ -5,6 +5,7 @@
 #include "Containers/Queue.h"
 #include "NPCCharacterSheet.h"
 #include "NPCDialogTypes.h"
+#include "NPCAttemptTracker.h"
 #include "LlamaSubsystem.h"
 #include "NPCDialogSubsystem.generated.h"
 
@@ -25,8 +26,18 @@ struct FNPCConversationState
 	UPROPERTY()
 	TArray<FNPCConversationEntry> ConversationHistory;
 
-	UPROPERTY()
-	int32 MaxHistoryEntries = 12;
+	FNPCAttemptTracker AttemptTracker;
+
+	// Lowered when a prompt turned out not to fit after all. See SelectHistoryForPrompt.
+	float PromptBudgetScale = 1.0f;
+};
+
+/** What the model gets to see of earlier rounds of the question the player just repeated. */
+enum class ENPCRepeatVisibility : uint8
+{
+	All,
+	FirstAtEnd, // Only the first round, placed right before the repeat so the NPC can refer to it.
+	None
 };
 
 /** One queued generation request, waiting its turn against the shared model. */
@@ -56,7 +67,7 @@ public:
 
 	/** Call once per NPC, e.g. from UNPCDialogueComponent::BeginPlay. Safe to call again (no-op if already registered). */
 	UFUNCTION(BlueprintCallable, Category = "NPC|Dialogue")
-	void RegisterNPC(FName NPCId, UNPCCharacterSheetAsset* CharacterSheetAsset, int32 MaxHistoryEntries = 12);
+	void RegisterNPC(FName NPCId, UNPCCharacterSheetAsset* CharacterSheetAsset);
 
 	/**
 	 * Records the player's line for NPCId and enqueues a generation request.
@@ -81,12 +92,29 @@ public:
 	TArray<FNPCConversationEntry> GetConversationHistory(FName NPCId) const;
 
 	void SaveHistoryToDisk(FName NPCId, const FNPCConversationState& State); 
-	bool LoadHistoryFromDisk(FName NPCId, TArray<FNPCConversationEntry>& OutHistory) const;
+	bool LoadHistoryFromDisk(FName NPCId, FNPCConversationState& OutState) const;
 
 	// Keyed by NPCId only. Name and role are not unique, so using them would
 	// let two NPCs read and overwrite each other's history.
 	FString GetHistoryFilePath(FName NPCId) const;
 	FString SanitizeForFilename(const FString& Input) const;
+
+	/**
+	 * Picks which lines of the history the model gets to see, oldest first.
+	 *
+	 * The full history is always kept and saved, but the model can only read a
+	 * limited amount at once. When a prompt is too long the plugin drops the
+	 * newest text, which is the player's question, and answers anyway. So the
+	 * oldest lines are left out instead. The last line is always included.
+	 *
+	 * A small model copies what it said before, so an NPC that sees its own
+	 * earlier replies to a repeated question keeps giving the same one. Repeats
+	 * says which of those rounds it gets to see.
+	 */
+	static TArray<int32> SelectHistoryForPrompt(const TArray<FNPCConversationEntry>& History, int32 TokenBudget, ENPCRepeatVisibility Repeats = ENPCRepeatVisibility::All);
+
+	/** Rough and on the high side: English is about 4 characters per token. */
+	static int32 EstimateTokens(const FString& Text) { return Text.Len() / 3 + 8; }
 
 	/** Ids of every NPC currently registered, in registration order. */
 	UFUNCTION(BlueprintPure, Category = "NPC|Dialogue")
@@ -94,10 +122,20 @@ public:
 
 	const UNPCCharacterSheetAsset* GetCharacterSheet(FName NPCId) const;
 
-	/** Swaps in a history without touching the save file. Used by the context-bleed test to run on a clean slate and restore afterwards. */
-	void SetConversationHistory(FName NPCId, const TArray<FNPCConversationEntry>& History);
+	/** Swaps in a history and attempt counts without touching the save file. Used by the tests to run on a clean slate and restore afterwards. */
+	void SetConversationHistory(FName NPCId, const TArray<FNPCConversationEntry>& History, const FNPCAttemptTracker& Attempts = FNPCAttemptTracker());
 
-	/** While true, finished replies are not written to disk. */
+	FNPCAttemptTracker GetAttemptTracker(FName NPCId) const;
+
+	/** How often the player already asked this NPC the same thing. */
+	UFUNCTION(BlueprintPure, Category = "NPC|Dialogue")
+	int32 GetAttemptCount(FName NPCId, const FString& PlayerLine) const;
+
+	/** When off, attempts are still counted but the NPC is not told about them. The attempt test uses this as its control. */
+	UFUNCTION(BlueprintCallable, Category = "NPC|Dialogue")
+	void SetAttemptReactionsEnabled(bool bEnabled) { bAttemptReactionsEnabled = bEnabled; }
+
+	/** While false, replies are not written to the save file or the speed log. */
 	void SetAutoSaveEnabled(bool bEnabled) { bAutoSaveEnabled = bEnabled; }
 
 	UFUNCTION(BlueprintCallable, Category = "NPC|Benchmark")
@@ -151,6 +189,7 @@ private:
 	TQueue<FPendingDialogueRequest> PendingRequests;
 	bool bIsGenerating = false;
 	bool bAutoSaveEnabled = true;
+	bool bAttemptReactionsEnabled = true;
 
 	UPROPERTY()
 	TObjectPtr<ULlamaSubsystem> LlamaModelInstance;
@@ -168,8 +207,6 @@ private:
 
 	// Builds persona + rolling history into the final prompt string for one NPC.
 	FString BuildFullPromptForNPC(const FNPCConversationState& State) const;
-
-	void TrimHistoryIfNeeded(FNPCConversationState& State);
 
 	// Called once the model finishes; records the response, fires the
 	// caller's callback, then advances the queue.

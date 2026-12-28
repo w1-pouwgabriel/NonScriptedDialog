@@ -6,6 +6,8 @@
 #include "Components/Button.h"
 #include "Components/TextBlock.h"
 #include "GameFramework/PlayerController.h"
+#include "GameFramework/Pawn.h"
+#include "GameFramework/PawnMovementComponent.h"
 #include "NPCDialogSubsystem.h"
 
 void UNPCChatWidget::NativeConstruct()
@@ -15,6 +17,11 @@ void UNPCChatWidget::NativeConstruct()
 	if (SendButton)
 	{
 		SendButton->OnClicked.AddDynamic(this, &UNPCChatWidget::HandleSendClicked);
+	}
+
+	if (CloseButton) 
+	{
+		CloseButton->OnClicked.AddDynamic(this, &UNPCChatWidget::CloseChatWindow);
 	}
 
 	if (PlayerInputBox)
@@ -29,10 +36,16 @@ void UNPCChatWidget::NativeConstruct()
 			Subsystem->OnNPCTokenStreamed.AddDynamic(this, &UNPCChatWidget::HandleTokenStreamed);
 		}
 	}
+
+	LockPlayerMovement();
 }
 
 void UNPCChatWidget::NativeDestruct()
 {
+	// Here rather than in CloseChatWindow, so the player is never left stuck
+	// when the window disappears some other way.
+	UnlockPlayerMovement();
+
 	if (UGameInstance* GI = GetGameInstance())
 	{
 		if (UNPCDialogSubsystem* Subsystem = GI->GetSubsystem<UNPCDialogSubsystem>())
@@ -42,6 +55,45 @@ void UNPCChatWidget::NativeDestruct()
 	}
 
 	Super::NativeDestruct();
+}
+
+void UNPCChatWidget::LockPlayerMovement()
+{
+	APlayerController* PC = GetOwningPlayer();
+	if (!PC || bMovementLocked)
+	{
+		return;
+	}
+	bMovementLocked = true;
+
+	// The window takes over the keyboard, so the game never hears that a held
+	// key was released and would keep walking. Forget held keys and ignore movement.
+	PC->FlushPressedKeys();
+	PC->SetIgnoreMoveInput(true);
+
+	// Also drop the speed the player already had, instead of sliding to a stop.
+	if (APawn* Pawn = PC->GetPawn())
+	{
+		Pawn->ConsumeMovementInputVector();
+		if (UPawnMovementComponent* Movement = Pawn->GetMovementComponent())
+		{
+			Movement->StopMovementImmediately();
+		}
+	}
+}
+
+void UNPCChatWidget::UnlockPlayerMovement()
+{
+	if (!bMovementLocked)
+	{
+		return;
+	}
+	bMovementLocked = false;
+
+	if (APlayerController* PC = GetOwningPlayer())
+	{
+		PC->SetIgnoreMoveInput(false);
+	}
 }
 
 void UNPCChatWidget::HandleTokenStreamed(FName StreamedNPCId, const FString& Token)

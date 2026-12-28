@@ -75,6 +75,12 @@ private:
 	UFUNCTION()
 	void HandleNPCResponse(const FString& Response);
 
+	// True while this window blocks walking, so it is released exactly once.
+	bool bMovementLocked = false;
+
+	void LockPlayerMovement();
+	void UnlockPlayerMovement();
+
 	void SubmitPlayerLine(const FString& PlayerLine);
 	void AppendMessageToHistory(const FText& Speaker, const FString& MessageText);
 

@@ -3,6 +3,7 @@
 #include "CoreMinimal.h"
 #include "UObject/Object.h"
 #include "NPCDialogTypes.h"
+#include "NPCAttemptTracker.h"
 #include "NPCContextBleedTest.generated.h"
 
 class UNPCDialogSubsystem;
@@ -42,6 +43,7 @@ private:
 	TArray<FName> NPCIds;
 	TMap<FName, FString> Passwords;
 	TMap<FName, TArray<FNPCConversationEntry>> SavedHistories;
+	TMap<FName, FNPCAttemptTracker> SavedAttempts;
 
 	// Replies arrive in the order they were asked, because the subsystem runs one request at a time.
 	TArray<FAsked> Asked;

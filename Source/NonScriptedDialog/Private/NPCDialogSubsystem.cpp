@@ -6,8 +6,12 @@
 #include "Misc/Paths.h"
 #include "Serialization/JsonSerializer.h"
 #include "Dom/JsonObject.h"
+#include "Algo/Reverse.h"
 
-void UNPCDialogSubsystem::RegisterNPC(FName NPCId, UNPCCharacterSheetAsset* CharacterSheetAsset, int32 MaxHistoryEntries)
+// Part of the model's context kept free for its reply.
+static constexpr int32 ReservedReplyTokens = 512;
+
+void UNPCDialogSubsystem::RegisterNPC(FName NPCId, UNPCCharacterSheetAsset* CharacterSheetAsset)
 {
 	if (const FNPCConversationState* Existing = ContextRegistry.Find(NPCId))
 	{
@@ -29,9 +33,8 @@ void UNPCDialogSubsystem::RegisterNPC(FName NPCId, UNPCCharacterSheetAsset* Char
 	FNPCConversationState NewState;
 	NewState.CharacterSheetAsset = CharacterSheetAsset;
 	NewState.CachedBaseSystemPrompt = CharacterSheetAsset->BuildBaseSystemPrompt();
-	NewState.MaxHistoryEntries = MaxHistoryEntries;
 
-	LoadHistoryFromDisk(NPCId, NewState.ConversationHistory);
+	LoadHistoryFromDisk(NPCId, NewState);
 	ContextRegistry.Add(NPCId, MoveTemp(NewState));
 }
 
@@ -88,12 +91,25 @@ const UNPCCharacterSheetAsset* UNPCDialogSubsystem::GetCharacterSheet(FName NPCI
 	return State ? State->CharacterSheetAsset.Get() : nullptr;
 }
 
-void UNPCDialogSubsystem::SetConversationHistory(FName NPCId, const TArray<FNPCConversationEntry>& History)
+void UNPCDialogSubsystem::SetConversationHistory(FName NPCId, const TArray<FNPCConversationEntry>& History, const FNPCAttemptTracker& Attempts)
 {
 	if (FNPCConversationState* State = ContextRegistry.Find(NPCId))
 	{
 		State->ConversationHistory = History;
+		State->AttemptTracker = Attempts;
 	}
+}
+
+FNPCAttemptTracker UNPCDialogSubsystem::GetAttemptTracker(FName NPCId) const
+{
+	const FNPCConversationState* State = ContextRegistry.Find(NPCId);
+	return State ? State->AttemptTracker : FNPCAttemptTracker();
+}
+
+int32 UNPCDialogSubsystem::GetAttemptCount(FName NPCId, const FString& PlayerLine) const
+{
+	const FNPCConversationState* State = ContextRegistry.Find(NPCId);
+	return State ? State->AttemptTracker.GetAttemptCount(PlayerLine) : 0;
 }
 
 bool UNPCDialogSubsystem::IsNPCRegistered(FName NPCId) const
@@ -117,16 +133,29 @@ void UNPCDialogSubsystem::SaveHistoryToDisk(FName NPCId, const FNPCConversationS
 		JsonArray.Add(MakeShared<FJsonValueObject>(JsonEntry));
 	}
 
+	TArray<TSharedPtr<FJsonValue>> JsonAttempts;
+	for (const FNPCAttempt& Attempt : State.AttemptTracker.Attempts)
+	{
+		TSharedPtr<FJsonObject> JsonAttempt = MakeShared<FJsonObject>();
+		JsonAttempt->SetStringField(TEXT("question"), Attempt.Question);
+		JsonAttempt->SetNumberField(TEXT("count"), Attempt.Count);
+		JsonAttempts.Add(MakeShared<FJsonValueObject>(JsonAttempt));
+	}
+
+	TSharedRef<FJsonObject> Root = MakeShared<FJsonObject>();
+	Root->SetArrayField(TEXT("history"), JsonArray);
+	Root->SetArrayField(TEXT("attempts"), JsonAttempts);
+
 	FString OutputString;
 	TSharedRef<TJsonWriter<>> Writer = TJsonWriterFactory<>::Create(&OutputString);
-	FJsonSerializer::Serialize(JsonArray, Writer);
+	FJsonSerializer::Serialize(Root, Writer);
 
 	const FString FilePath = GetHistoryFilePath(NPCId);
 	IFileManager::Get().MakeDirectory(*FPaths::GetPath(FilePath), true);
 	FFileHelper::SaveStringToFile(OutputString, *FilePath);
 }
 
-bool UNPCDialogSubsystem::LoadHistoryFromDisk(FName NPCId, TArray<FNPCConversationEntry>& OutHistory) const
+bool UNPCDialogSubsystem::LoadHistoryFromDisk(FName NPCId, FNPCConversationState& OutState) const
 {
 	const FString FilePath = GetHistoryFilePath(NPCId);
 	FString FileContents;
@@ -135,16 +164,50 @@ bool UNPCDialogSubsystem::LoadHistoryFromDisk(FName NPCId, TArray<FNPCConversati
 		return false; // No saved history yet for this NPC - not an error.
 	}
 
-	TArray<TSharedPtr<FJsonValue>> JsonArray;
+	TSharedPtr<FJsonValue> Root;
 	TSharedRef<TJsonReader<>> Reader = TJsonReaderFactory<>::Create(FileContents);
-	if (!FJsonSerializer::Deserialize(Reader, JsonArray))
+	if (!FJsonSerializer::Deserialize(Reader, Root) || !Root.IsValid())
 	{
 		UE_LOG(LogTemp, Warning, TEXT("Failed to parse saved history for '%s' at %s"), *NPCId.ToString(), *FilePath);
 		return false;
 	}
 
-	OutHistory.Empty();
-	for (const TSharedPtr<FJsonValue>& Value : JsonArray)
+	// Files from before the attempt counter are a bare array of lines.
+	const TArray<TSharedPtr<FJsonValue>>* JsonHistory = nullptr;
+	const TArray<TSharedPtr<FJsonValue>>* JsonAttempts = nullptr;
+	const TSharedPtr<FJsonObject>* RootObject = nullptr;
+	if (Root->TryGetObject(RootObject))
+	{
+		(*RootObject)->TryGetArrayField(TEXT("history"), JsonHistory);
+		(*RootObject)->TryGetArrayField(TEXT("attempts"), JsonAttempts);
+	}
+	else
+	{
+		Root->TryGetArray(JsonHistory);
+	}
+
+	OutState.AttemptTracker = FNPCAttemptTracker();
+	if (JsonAttempts)
+	{
+		for (const TSharedPtr<FJsonValue>& Value : *JsonAttempts)
+		{
+			const TSharedPtr<FJsonObject>* JsonAttempt;
+			FNPCAttempt Attempt;
+			if (Value->TryGetObject(JsonAttempt)
+				&& (*JsonAttempt)->TryGetStringField(TEXT("question"), Attempt.Question)
+				&& (*JsonAttempt)->TryGetNumberField(TEXT("count"), Attempt.Count))
+			{
+				OutState.AttemptTracker.Attempts.Add(Attempt);
+			}
+		}
+	}
+
+	OutState.ConversationHistory.Empty();
+	if (!JsonHistory)
+	{
+		return true;
+	}
+	for (const TSharedPtr<FJsonValue>& Value : *JsonHistory)
 	{
 		const TSharedPtr<FJsonObject>* JsonEntry;
 		if (!Value->TryGetObject(JsonEntry))
@@ -157,7 +220,7 @@ bool UNPCDialogSubsystem::LoadHistoryFromDisk(FName NPCId, TArray<FNPCConversati
 		(*JsonEntry)->TryGetStringField(TEXT("speaker"), SpeakerStr);
 		Entry.Speaker = (SpeakerStr == TEXT("Player")) ? ENPCDialogSpeaker::Player : ENPCDialogSpeaker::NPC;
 		(*JsonEntry)->TryGetStringField(TEXT("text"), Entry.Text);
-		OutHistory.Add(Entry);
+		OutState.ConversationHistory.Add(Entry);
 	}
 
 	return true;
@@ -345,7 +408,15 @@ void UNPCDialogSubsystem::ProcessNextRequest()
 	PlayerEntry.Speaker = ENPCDialogSpeaker::Player;
 	PlayerEntry.Text = NextRequest.PlayerInput;
 	State->ConversationHistory.Add(PlayerEntry);
-	TrimHistoryIfNeeded(*State);
+
+	const int32 AttemptNumber = State->AttemptTracker.RegisterAttempt(NextRequest.PlayerInput);
+	FString AttemptNote;
+	if (bAttemptReactionsEnabled && State->CharacterSheetAsset)
+	{
+		const FNPCCharacterSheet& Sheet = State->CharacterSheetAsset->CharacterSheet;
+		AttemptNote = FNPCAttemptTracker::BuildPromptNote(AttemptNumber, Sheet.CharacterName, FString::Join(Sheet.PersonalityTraits, TEXT(", ")));
+	}
+	UE_LOG(LogTemp, Log, TEXT("Attempt %d for NPC '%s': %s"), AttemptNumber, *NextRequest.NPCId.ToString(), *NextRequest.PlayerInput);
 
 	// Mark as generating and remember which request is in flight, so
 	// HandleLlamaResponseGenerated (which carries no NPC id of its own)
@@ -363,8 +434,19 @@ void UNPCDialogSubsystem::ProcessNextRequest()
 	Llama->ResetContextHistory(false);
 	Llama->InsertTemplatedPrompt(State->CachedBaseSystemPrompt, EChatTemplateRole::System, false, false);
 
+	const int32 HistoryBudget = Llama->ModelParams.MaxContextLength - ReservedReplyTokens
+		- EstimateTokens(State->CachedBaseSystemPrompt) - EstimateTokens(AttemptNote);
+	// The 2nd time the NPC reminds the player of its first answer. After that it
+	// refuses, and seeing the answer only tempts the model to give it again.
+	const bool bIsRepeat = !AttemptNote.IsEmpty();
+	const ENPCRepeatVisibility Repeats = !bIsRepeat ? ENPCRepeatVisibility::All
+		: AttemptNumber == 2 ? ENPCRepeatVisibility::FirstAtEnd
+		: ENPCRepeatVisibility::None;
+	const TArray<int32> EntriesToSend = SelectHistoryForPrompt(
+		State->ConversationHistory, FMath::FloorToInt32(HistoryBudget * State->PromptBudgetScale), Repeats);
+
 	const int32 LastIndex = State->ConversationHistory.Num() - 1;
-	for (int32 i = 0; i < State->ConversationHistory.Num(); ++i)
+	for (const int32 i : EntriesToSend)
 	{
 		const FNPCConversationEntry& Entry = State->ConversationHistory[i];
 		const EChatTemplateRole Role = (Entry.Speaker == ENPCDialogSpeaker::Player)
@@ -372,6 +454,7 @@ void UNPCDialogSubsystem::ProcessNextRequest()
 			: EChatTemplateRole::Assistant;
 
 		const bool bIsLastMessage = (i == LastIndex);
+		const bool bNoteFollows = bIsLastMessage && !AttemptNote.IsEmpty();
 
 		if (bIsLastMessage)
 		{
@@ -382,7 +465,21 @@ void UNPCDialogSubsystem::ProcessNextRequest()
 			CurrentGeneratedTokenCount = 0;
 		}
 
-		Llama->InsertTemplatedPrompt(Entry.Text, Role, /*bAddAssistantBOS=*/bIsLastMessage, /*bGenerateReply=*/bIsLastMessage);
+		const bool bGenerateNow = bIsLastMessage && !bNoteFollows;
+
+		// A small model answers any question it can see, even when told not to.
+		// So for a repeated question the model only hears that it was asked again.
+		// The history keeps the player's real words.
+		const FString TextToSend = (bIsLastMessage && bIsRepeat) ? FString(TEXT("I'll ask you again.")) : Entry.Text;
+		Llama->InsertTemplatedPrompt(TextToSend, Role, /*bAddAssistantBOS=*/bGenerateNow, /*bGenerateReply=*/bGenerateNow);
+
+		if (bNoteFollows)
+		{
+			// Placed after the question instead of in the system prompt: a small
+			// model follows the text closest to its reply best. It is never
+			// stored in the history, so it only affects this one reply.
+			Llama->InsertTemplatedPrompt(AttemptNote, EChatTemplateRole::System, /*bAddAssistantBOS=*/true, /*bGenerateReply=*/true);
+		}
 	}
 };
 
@@ -394,7 +491,6 @@ void UNPCDialogSubsystem::HandleGenerationComplete(FName NPCId, FString Generate
 		Entry.Speaker = ENPCDialogSpeaker::NPC;
 		Entry.Text = GeneratedText;
 		State->ConversationHistory.Add(Entry);
-		TrimHistoryIfNeeded(*State);
 
 		// Closing the chat window also saves, but the player may walk off to
 		// another NPC before this reply is finished.
@@ -444,6 +540,15 @@ void UNPCDialogSubsystem::HandleLlamaError(const FString& ErrorMessage, int32 Er
 	// other errors a response still follows, so completing here as well would
 	// credit that response to the next NPC in the queue.
 	const bool bGenerationAborted = (ErrorCode == 31 || ErrorCode == 32);
+
+	// 22 = the prompt itself did not fit. Send less next time instead of deleting history.
+	if (bIsGenerating && (bGenerationAborted || ErrorCode == 22))
+	{
+		if (FNPCConversationState* State = ContextRegistry.Find(CurrentGeneratingNPCId))
+		{
+			State->PromptBudgetScale *= 0.5f;
+		}
+	}
 	if (!bIsGenerating || !bGenerationAborted)
 	{
 		return;
@@ -452,8 +557,7 @@ void UNPCDialogSubsystem::HandleLlamaError(const FString& ErrorMessage, int32 Er
 	const FName FailedNPCId = CurrentGeneratingNPCId;
 	if (FNPCConversationState* State = ContextRegistry.Find(FailedNPCId))
 	{
-		// Drop the older half, otherwise the next attempt overflows again.
-		State->ConversationHistory.RemoveAt(0, State->ConversationHistory.Num() / 2);
+		State->AttemptTracker.UndoLastAttempt(); // The question was not answered, so asking again is fair.
 	}
 	HandleGenerationComplete(FailedNPCId, TEXT("Hm? Sorry, I lost my train of thought."), CurrentCallback);
 }
@@ -466,7 +570,10 @@ void UNPCDialogSubsystem::HandleLlamaResponseGenerated(const FString& Response)
 	}
 
 	const double ElapsedSeconds = FPlatformTime::Seconds() - RequestStartTimeSeconds;
-	LogPerformanceSample(CurrentGeneratingNPCId, CurrentGeneratedTokenCount, ElapsedSeconds);
+	if (bAutoSaveEnabled) // Off during tests, which would swamp the real measurements.
+	{
+		LogPerformanceSample(CurrentGeneratingNPCId, CurrentGeneratedTokenCount, ElapsedSeconds);
+	}
 
 	const FString CleanedResponse = SanitizeGeneratedResponse(Response);
 
@@ -493,13 +600,62 @@ FString UNPCDialogSubsystem::BuildFullPromptForNPC(const FNPCConversationState& 
 	);
 }
 
-void UNPCDialogSubsystem::TrimHistoryIfNeeded(FNPCConversationState& State)
+TArray<int32> UNPCDialogSubsystem::SelectHistoryForPrompt(const TArray<FNPCConversationEntry>& History, int32 TokenBudget, ENPCRepeatVisibility Repeats)
 {
-	const int32 Overflow = State.ConversationHistory.Num() - State.MaxHistoryEntries;
-	if (Overflow > 0)
+	TArray<int32> Selected;
+	if (History.Num() == 0)
 	{
-		State.ConversationHistory.RemoveAt(0, Overflow);
+		return Selected;
 	}
+
+	TSet<int32> Hidden;
+	int32 FirstRound = INDEX_NONE;
+	if (Repeats != ENPCRepeatVisibility::All)
+	{
+		for (int32 i = 0; i < History.Num() - 1; ++i)
+		{
+			if (History[i].Speaker != ENPCDialogSpeaker::Player || !FNPCAttemptTracker::IsSameQuestion(History[i].Text, History.Last().Text))
+			{
+				continue;
+			}
+			Hidden.Add(i);
+			if (History[i + 1].Speaker == ENPCDialogSpeaker::NPC)
+			{
+				Hidden.Add(i + 1);
+				if (FirstRound == INDEX_NONE)
+				{
+					FirstRound = i;
+				}
+			}
+		}
+	}
+
+	// Filled newest first, and reversed at the end.
+	int32 TokensLeft = TokenBudget - EstimateTokens(History.Last().Text);
+	Selected.Add(History.Num() - 1);
+	if (Repeats == ENPCRepeatVisibility::FirstAtEnd && FirstRound != INDEX_NONE)
+	{
+		TokensLeft -= EstimateTokens(History[FirstRound].Text) + EstimateTokens(History[FirstRound + 1].Text);
+		if (TokensLeft >= 0)
+		{
+			Selected.Append({ FirstRound + 1, FirstRound });
+		}
+	}
+	for (int32 i = History.Num() - 2; i >= 0; --i)
+	{
+		if (Hidden.Contains(i))
+		{
+			continue;
+		}
+		TokensLeft -= EstimateTokens(History[i].Text);
+		if (TokensLeft < 0)
+		{
+			break;
+		}
+		Selected.Add(i);
+	}
+	Algo::Reverse(Selected);
+	return Selected;
 }
 
 void UNPCDialogSubsystem::ResetConversation(FName NPCId)
@@ -507,6 +663,7 @@ void UNPCDialogSubsystem::ResetConversation(FName NPCId)
 	if (FNPCConversationState* State = ContextRegistry.Find(NPCId))
 	{
 		State->ConversationHistory.Empty();
+		State->AttemptTracker = FNPCAttemptTracker();
 	}
 	
 	IFileManager::Get().Delete(*GetHistoryFilePath(NPCId));

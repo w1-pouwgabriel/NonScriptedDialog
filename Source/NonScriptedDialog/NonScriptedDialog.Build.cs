@@ -25,7 +25,7 @@ public class NonScriptedDialog : ModuleRules
 			"JsonUtilities"
         });
 
-		PrivateDependencyModuleNames.AddRange(new string[] { });
+		PrivateDependencyModuleNames.AddRange(new string[] { "RHI" });
 
 		PublicIncludePaths.AddRange(new string[] {
 			"NonScriptedDialog",

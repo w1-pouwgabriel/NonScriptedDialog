@@ -25,9 +25,6 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "NPC")
 	TObjectPtr<UNPCCharacterSheetAsset> CharacterSheetAsset;
 
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "NPC", meta = (ClampMin = "1"))
-	int32 MaxHistoryEntries = 12;
-
 	/**
 	 * Sends the player's line to the subsystem and queues a generation
 	 * request. OnComplete fires once the shared model produces a response

@@ -69,6 +69,7 @@ void UNPCContextBleedTest::Start(UNPCDialogSubsystem* InSubsystem, int32 InRound
 	for (const FName& Id : NPCIds)
 	{
 		SavedHistories.Add(Id, Subsystem->GetConversationHistory(Id));
+		SavedAttempts.Add(Id, Subsystem->GetAttemptTracker(Id));
 	}
 
 	Csv = TEXT("Round,NPCId,Step,Password,LeakedFrom,Misrouted,SecondsSinceQueued,Question,Reply\n");
@@ -189,7 +190,7 @@ void UNPCContextBleedTest::Finish()
 {
 	for (const TPair<FName, TArray<FNPCConversationEntry>>& Saved : SavedHistories)
 	{
-		Subsystem->SetConversationHistory(Saved.Key, Saved.Value);
+		Subsystem->SetConversationHistory(Saved.Key, Saved.Value, SavedAttempts[Saved.Key]);
 	}
 	Subsystem->SetAutoSaveEnabled(true);
 
